@@ -2,7 +2,7 @@ import undetected_chromedriver as uc
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, NoSuchElementException
 import pandas as pd
 import time
 import re
@@ -10,207 +10,228 @@ import random
 import json
 import os
 import config
+from utils import extract_model, get_field
+from logger import setup
+
+log = setup()
 
 PROGRESS_FILE = "progress.json"
 
 
-def load_progress():
-    if os.path.exists(PROGRESS_FILE):
-        with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        print(f"Найден прогресс: {len(data['products'])} товаров — продолжаем")
-        return data["products"], set(data["seen_links"])
-    return [], set()
+class CeneoScraper:
+    def __init__(self):
+        self.products: list[dict] = []
+        self.seen_links: set[str] = set()
+        self.driver = None
+        self.wait = None
 
+    def _setup_driver(self):
+        options = uc.ChromeOptions()
+        options.add_argument("--window-size=1920,1080")
+        options.add_argument("--lang=pl-PL")
+        options.add_argument("--disable-blink-features=AutomationControlled")
+        options.add_argument("--no-sandbox")
+        options.add_argument("--disable-gpu")
 
-def save_progress(products, seen_links):
-    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
-        json.dump({"products": products, "seen_links": list(seen_links)}, f, ensure_ascii=False)
+        self.driver = uc.Chrome(options=options, headless=config.HEADLESS)
 
+        if config.HEADLESS:
+            self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": """
+                    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                    Object.defineProperty(navigator, 'plugins',   {get: () => [1, 2, 3, 4, 5]});
+                    Object.defineProperty(navigator, 'languages', {get: () => ['pl-PL', 'pl', 'en-US', 'en']});
+                    window.chrome = {runtime: {}};
+                """
+            })
+            self.driver.execute_cdp_cmd("Emulation.setUserAgentOverride", {
+                "userAgent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/147.0.0.0 Safari/537.36"
+                )
+            })
 
-def extract_model(card, name, link=""):
-    for sel in [".cat-prod-row__code", ".cat-prod-row__product-code"]:
+        self.wait = WebDriverWait(self.driver, config.WAIT_TIMEOUT)
+
+    def _load_progress(self):
+        if os.path.exists(PROGRESS_FILE):
+            with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.products = data["products"]
+            self.seen_links = set(data["seen_links"])
+            log.info("Найден прогресс: %d товаров — продолжаем", len(self.products))
+
+    def _save_progress(self):
+        with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"products": self.products, "seen_links": list(self.seen_links)}, f, ensure_ascii=False)
+
+    def _jitter(self, base, spread=0.3):
+        return random.uniform(base * (1 - spread), base * (1 + spread))
+
+    def _scroll_down(self):
+        for _ in range(config.SCROLL_COUNT):
+            self.driver.execute_script(f"window.scrollBy(0, {config.SCROLL_PIXELS});")
+            time.sleep(self._jitter(config.SCROLL_DELAY))
+
+    def _wait_for_cards(self):
+        self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".cat-prod-row")))
+
+    def _dismiss_cookie_banner(self):
+        selectors = [
+            "button#didomi-notice-agree-button",
+            "button[aria-label*='kceptuj']",
+            ".cmp__btn--accept",
+            "button[data-testid='accept-cookies']",
+            ".cookie-bar__accept",
+            "#onetrust-accept-btn-handler",
+        ]
+        for sel in selectors:
+            try:
+                btn = self.driver.find_element(By.CSS_SELECTOR, sel)
+                if btn.is_displayed():
+                    btn.click()
+                    log.info("Куки-баннер закрыт: %s", sel)
+                    time.sleep(0.5)
+                    return
+            except NoSuchElementException:
+                continue
+            except Exception as e:
+                log.debug("Не вышло закрыть %s: %s", sel, e)
+
         try:
-            code = card.find_element(By.CSS_SELECTOR, sel).text.strip()
-            if code:
-                return code
-        except Exception:
-            pass
+            btn = self.driver.find_element(
+                By.XPATH,
+                "//button[contains(translate(., 'AKCEPTUJÓŻ', 'akceptujóż'), 'akceptuj') "
+                "or contains(translate(., 'ZGADZAM', 'zgadzam'), 'zgadzam')]"
+            )
+            if btn.is_displayed():
+                btn.click()
+                log.info("Куки-баннер закрыт (по тексту)")
+                time.sleep(0.5)
+        except NoSuchElementException:
+            log.debug("Куки-баннер не найден")
 
-    base = re.sub(r'\s*##.*$', '', name).strip()
+    def _navigate(self, url) -> bool:
+        for attempt in range(1, config.PAGE_RETRIES + 1):
+            try:
+                self.driver.get(url)
+                self._wait_for_cards()
+                self._dismiss_cookie_banner()
+                return True
+            except TimeoutException:
+                log.warning("Таймаут загрузки (попытка %d/%d)", attempt, config.PAGE_RETRIES)
+                time.sleep(self._jitter(3))
+        log.error("Не удалось загрузить страницу: %s", url)
+        return False
 
-    for sel in [".cat-prod-row__producer-name", ".cat-prod-row__producer", ".producer-name"]:
+    def _scrape_card(self, card) -> dict | None:
         try:
-            brand = card.find_element(By.CSS_SELECTOR, sel).text.strip()
-            if brand and brand in base:
-                after = base[base.index(brand) + len(brand):].strip()
-                if after:
-                    return after
-        except Exception:
-            pass
+            link = card.find_element(By.TAG_NAME, "a").get_attribute("href")
+            name = card.find_element(By.CSS_SELECTOR, ".cat-prod-row__name").text.strip()
+        except NoSuchElementException as e:
+            log.warning("Карточка без ссылки/имени (вёрстка изменилась?): %s", e.msg)
+            return None
 
-    url_match = re.search(r'ceneo\.pl/([^/;?#]+?)(?:\.htm)?(?:[;?#]|$)', link)
-    if url_match:
-        slug = url_match.group(1)
-        if not slug.isdigit():
-            slug = re.sub(r'-\d{6,}$', '', slug)
-            parts = slug.split('-')
-            # Убираем первое слово если это бренд (только буквы, с заглавной)
-            if parts and re.match(r'^[A-Z][a-zA-Z]+$', parts[0]):
-                parts = parts[1:]
-            return ' '.join(parts).strip()
+        if not link or link in self.seen_links:
+            return None
 
-    match = re.search(
-        r'\b([A-Z][A-Za-z0-9\+]{1,9}(?:[-\s/][A-Za-z0-9][A-Za-z0-9\+\-/]*){0,6})\s*$',
-        base
-    )
-    return match.group(1).strip() if match else ""
+        price_match = re.search(r"(\d[\d\s]*,\d{2})\s*zł", card.text)
+        if not price_match:
+            return None
 
-
-def get_field(card, *selectors):
-    for sel in selectors:
         try:
-            val = card.find_element(By.CSS_SELECTOR, sel).text.strip()
-            if val:
-                return val
-        except Exception:
-            pass
-    return ""
+            price   = float(price_match.group(1).replace(" ", "").replace(",", "."))
+            model   = "" if config.USE_AI_MODELS else extract_model(card, name, link)
+            rating  = get_field(card, ".cat-prod-row__rating-info", ".product-score", ".stars-rating__rate")
+            reviews = get_field(card, ".cat-prod-row__rating-count", ".rating-count", ".reviews-count")
+            offers  = get_field(card, ".cat-prod-row__multiple-offers", ".offers-count")
+
+            reviews = re.search(r'\d+', reviews).group() if re.search(r'\d+', reviews) else reviews
+            offers  = re.search(r'\d+', offers).group()  if re.search(r'\d+', offers)  else offers
+
+            return {
+                "Название":    name,
+                "Модель":      model,
+                "Цена (PLN)":  price,
+                "Рейтинг":     rating,
+                "Отзывы":      reviews,
+                "Предложений": offers,
+                "Ссылка":      link,
+            }
+        except Exception as e:
+            log.warning("Ошибка парсинга %s: %s", link, e)
+            return None
+
+    def run(self) -> list[dict]:
+        self._setup_driver()
+        self._load_progress()
+
+        log.info("Старт парсинга")
+        try:
+            if not self._navigate(config.START_URL):
+                return self.products
+
+            while len(self.products) < config.MAX_PRODUCTS:
+                self._scroll_down()
+                cards = self.driver.find_elements(By.CSS_SELECTOR, ".cat-prod-row")
+                added = 0
+                skipped = 0
+
+                for card in cards[3:]:
+                    if len(self.products) >= config.MAX_PRODUCTS:
+                        break
+
+                    product = self._scrape_card(card)
+                    if product is None:
+                        skipped += 1
+                        continue
+
+                    added += 1
+                    self.products.append(product)
+                    self.seen_links.add(product["Ссылка"])
+                    log.info("[%d] %s | %.2f zł", len(self.products),
+                             product["Модель"] or product["Название"][:45],
+                             product["Цена (PLN)"])
+
+                    if len(self.products) % config.SAVE_EVERY == 0:
+                        self._save_progress()
+                        log.info("Прогресс сохранён (%d товаров)", len(self.products))
+
+                log.info("Страница: карточек %d | добавлено %d | пропущено %d", len(cards), added, skipped)
+
+                try:
+                    next_btn = self.wait.until(
+                        EC.element_to_be_clickable((By.CSS_SELECTOR, "a.pagination__next"))
+                    )
+                    self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", next_btn)
+                    time.sleep(self._jitter(1))
+                    next_btn.click()
+                    time.sleep(self._jitter(config.NEXT_PAGE_DELAY))
+                    self._wait_for_cards()
+                except TimeoutException:
+                    log.info("Следующей страницы нет — парсинг завершён")
+                    break
+
+        finally:
+            try:
+                self.driver.quit()
+            except Exception:
+                pass
+
+        if os.path.exists(PROGRESS_FILE):
+            os.remove(PROGRESS_FILE)
+
+        log.info("Всего товаров: %d", len(self.products))
+        return self.products
 
 
 def run() -> list[dict]:
-    options = uc.ChromeOptions()
-    options.add_argument("--window-size=1920,1080")
-    options.add_argument("--lang=pl-PL")
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-gpu")
-
-    driver = uc.Chrome(options=options, version_main=147, headless=config.HEADLESS)
-
-    if config.HEADLESS:
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": """
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                Object.defineProperty(navigator, 'plugins',   {get: () => [1, 2, 3, 4, 5]});
-                Object.defineProperty(navigator, 'languages', {get: () => ['pl-PL', 'pl', 'en-US', 'en']});
-                window.chrome = {runtime: {}};
-            """
-        })
-        driver.execute_cdp_cmd("Emulation.setUserAgentOverride", {
-            "userAgent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/147.0.0.0 Safari/537.36"
-            )
-        })
-
-    wait = WebDriverWait(driver, config.WAIT_TIMEOUT)
-    products, seen_links = load_progress()
-
-    def jitter(base, spread=0.3):
-        return random.uniform(base * (1 - spread), base * (1 + spread))
-
-    def scroll_down():
-        for _ in range(config.SCROLL_COUNT):
-            driver.execute_script(f"window.scrollBy(0, {config.SCROLL_PIXELS});")
-            time.sleep(jitter(config.SCROLL_DELAY))
-
-    def wait_for_cards():
-        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".cat-prod-row")))
-
-    def navigate(url):
-        for attempt in range(1, config.PAGE_RETRIES + 1):
-            try:
-                driver.get(url)
-                wait_for_cards()
-                return True
-            except TimeoutException:
-                print(f"Таймаут загрузки (попытка {attempt}/{config.PAGE_RETRIES})")
-                time.sleep(jitter(3))
-        print("Не удалось загрузить страницу")
-        return False
-
-    print("Старт парсинга")
-    try:
-        if not navigate(config.START_URL):
-            return products
-
-        while len(products) < config.MAX_PRODUCTS:
-            scroll_down()
-            cards = driver.find_elements(By.CSS_SELECTOR, ".cat-prod-row")
-            print(f"Карточек на странице: {len(cards)}")
-
-            for card in cards:
-                if len(products) >= config.MAX_PRODUCTS:
-                    break
-                try:
-                    link = card.find_element(By.TAG_NAME, "a").get_attribute("href")
-                    if not link or link in seen_links:
-                        continue
-
-                    name = card.find_element(By.CSS_SELECTOR, ".cat-prod-row__name").text.strip()
-                    text = card.text
-                    price_match = re.search(r"(\d[\d\s]*,\d{2})\s*zł", text)
-                    if not price_match:
-                        continue
-
-                    price   = float(price_match.group(1).replace(" ", "").replace(",", "."))
-                    model   = "" if config.USE_AI_MODELS else extract_model(card, name, link)
-                    rating  = get_field(card, ".cat-prod-row__rating-info", ".product-score", ".stars-rating__rate")
-                    reviews = get_field(card, ".cat-prod-row__rating-count", ".rating-count", ".reviews-count")
-                    offers  = get_field(card, ".cat-prod-row__multiple-offers", ".offers-count")
-
-                    reviews = re.search(r'\d+', reviews).group() if re.search(r'\d+', reviews) else reviews
-                    offers  = re.search(r'\d+', offers).group()  if re.search(r'\d+', offers)  else offers
-
-                    products.append({
-                        "Название":    name,
-                        "Модель":      model,
-                        "Цена (PLN)":  price,
-                        "Рейтинг":     rating,
-                        "Отзывы":      reviews,
-                        "Предложений": offers,
-                        "Ссылка":      link,
-                    })
-                    seen_links.add(link)
-                    print(f"[{len(products)}] {model or name[:45]} | {price} zł")
-
-                    if len(products) % config.SAVE_EVERY == 0:
-                        save_progress(products, seen_links)
-                        print(f"  Прогресс сохранён ({len(products)} товаров)")
-
-                except Exception:
-                    continue
-
-            try:
-                next_btn = wait.until(
-                    EC.element_to_be_clickable((By.CSS_SELECTOR, "a.pagination__next"))
-                )
-                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", next_btn)
-                time.sleep(jitter(1))
-                next_btn.click()
-                time.sleep(jitter(config.NEXT_PAGE_DELAY))
-                wait_for_cards()
-            except TimeoutException:
-                print("Следующей страницы нет — парсинг завершён")
-                break
-
-    finally:
-        try:
-            driver.quit()
-        except Exception:
-            pass
-
-    if os.path.exists(PROGRESS_FILE):
-        os.remove(PROGRESS_FILE)
-
-    print(f"Всего товаров: {len(products)}")
-    return products
+    return CeneoScraper().run()
 
 
 if __name__ == "__main__":
     products = run()
     if products:
         pd.DataFrame(products).to_excel(config.OUTPUT_FILE, index=False)
-        print(f"Сохранено: {config.OUTPUT_FILE}")
+        log.info("Сохранено: %s", config.OUTPUT_FILE)

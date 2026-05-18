@@ -6,3 +6,5 @@ __pycache__/
 save/
 *.xlsx
 *.json
+.deps_installed
+*.log
